@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FSM Alpine.js (tipo transitions)</title>
+  <script defer src="vendor/alpine.min.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; line-height: 1.35; }
+    .grid { display: grid; gap: 12px; grid-template-columns: 1fr; max-width: 980px; }
+    @media (min-width: 900px) { .grid { grid-template-columns: 1fr 1fr; } }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 12px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+    button { padding: 8px 12px; border: 1px solid #ccc; background: #fff; border-radius: 8px; cursor: pointer; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .pill { display: inline-block; padding: 2px 8px; border: 1px solid #ddd; border-radius: 999px; }
+    ul { margin: 8px 0 0; padding-left: 20px; }
+    input[type="text"] { padding: 8px 10px; border: 1px solid #ccc; border-radius: 8px; }
+    label { user-select: none; }
+    details pre { margin: 8px 0 0; padding: 10px; border: 1px solid #eee; border-radius: 10px; overflow: auto; }
+  </style>
+</head>
+
+<body x-data="fsmApp()">
+  <h1>FSM en Alpine.js</h1>
+
+  <div class="grid">
+    <div class="card">
+      <div>Estado actual: <span class="pill mono" x-text="state"></span></div>
+      <div style="margin-top:8px">
+        Payload (texto): <span class="mono" x-text="payloadText || '(vacío)'"></span>
+      </div>
+
+      <div class="row">
+        <input type="text" x-model="payloadText" placeholder="payload para el trigger (ej: user=rick)" />
+      </div>
+
+      <div class="row">
+        <button @click="trigger('start', { note: payloadText })"  :disabled="!can('start')">start</button>
+        <button @click="trigger('pause', { note: payloadText })"  :disabled="!can('pause')">pause</button>
+        <button @click="trigger('resume', { note: payloadText })" :disabled="!can('resume')">resume</button>
+        <button @click="trigger('stop', { note: payloadText })"   :disabled="!can('stop')">stop</button>
+        <button @click="trigger('reset', { note: payloadText })"  :disabled="!can('reset')">reset</button>
+        <button @click="trigger('ping', { note: payloadText })"   :disabled="!can('ping')">ping (internal)</button>
+      </div>
+
+      <div class="row">
+        <label class="mono">
+          <input type="checkbox" x-model="flags.allowedToStart" />
+          allowedToStart (condición)
+        </label>
+        <label class="mono">
+          <input type="checkbox" x-model="flags.maintenanceMode" />
+          maintenanceMode (bloquea resume)
+        </label>
+      </div>
+
+      <details>
+        <summary class="mono">Ver tabla de transiciones</summary>
+        <pre class="mono" x-text="prettyTransitions()"></pre>
+      </details>
+    </div>
+
+    <div class="card">
+      <div class="mono">Log (más nuevo arriba)</div>
+      <ul class="mono">
+        <template x-for="(line, i) in log" :key="i">
+          <li x-text="line"></li>
+        </template>
+      </ul>
+    </div>
+  </div>
+
+  <script>
+    function fsmApp() {
+      return {
+        // --- modelo/ctx ---
+        state: "idle",
+        payloadText: "",
+        log: [],
+        flags: {
+          allowedToStart: true,
+          maintenanceMode: false,
+        },
+
+        // --- hooks estilo "transitions" ---
+        // Globales por evento (before/after), opcionalmente sobreescritos por transición
+        callbacks: {
+          before: {
+            start(ctx, payload) { ctx._push(`before start (payload.note=${payload?.note ?? ""})`); },
+            stop(ctx) { ctx._push("before stop"); },
+          },
+          after: {
+            start(ctx) { ctx._push("after start"); },
+            stop(ctx)  { ctx._push("after stop"); },
+            reset(ctx) { ctx._push("after reset"); },
+            ping(ctx)  { ctx._push("after ping"); },
+          }
+        },
+
+        // on_enter_<state> / on_exit_<state>
+        // (aquí lo represento como mapas para no depender de nombres de métodos)
+        onEnter: {
+          running(ctx, payload) { ctx._push(`on_enter_running (note=${payload?.note ?? ""})`); },
+          paused(ctx) { ctx._push("on_enter_paused"); },
+          stopped(ctx) { ctx._push("on_enter_stopped"); },
+          idle(ctx) { ctx._push("on_enter_idle"); },
+        },
+        onExit: {
+          running(ctx) { ctx._push("on_exit_running"); },
+          paused(ctx) { ctx._push("on_exit_paused"); },
+          stopped(ctx) { ctx._push("on_exit_stopped"); },
+          idle(ctx) { ctx._push("on_exit_idle"); },
+        },
+
+        // --- condiciones (pueden ser globales por evento) ---
+        conditions: {
+          start(ctx) { return ctx.flags.allowedToStart; },
+          resume(ctx) { return !ctx.flags.maintenanceMode; },
+        },
+
+        // --- transiciones: múltiples reglas por estado+evento ---
+        // key: `${from}:${event}`; from puede ser "*" (wildcard)
+        // value: array de reglas en orden (la primera que pase condiciones gana)
+        // regla: { to, internal?, before?, after?, cond? }
+        transitions: {
+          "idle:start": [
+            { to: "running" },
+          ],
+          "running:pause": [
+            { to: "paused" },
+          ],
+          "paused:resume": [
+            // ejemplo: cond específica de transición (si quieres)
+            { to: "running" }, // la cond global de "resume" aplica igual
+          ],
+          "*:stop": [
+            { to: "stopped" },
+          ],
+          "stopped:reset": [
+            { to: "idle" },
+          ],
+
+          // internal transition: ejecuta hooks pero NO cambia de estado
+          "*:ping": [
+            { internal: true, to: null },
+          ],
+        },
+
+        // --- helpers internos ---
+        _key(from, event) { return `${from}:${event}`; },
+
+        _push(msg) {
+          const ts = new Date().toISOString().slice(11, 19);
+          this.log.unshift(`[${ts}] ${msg}`);
+        },
+
+        prettyTransitions() {
+          // sólo para mostrar en pantalla
+          return JSON.stringify(this.transitions, (k, v) => {
+            if (typeof v === "function") return "[Function]";
+            return v;
+          }, 2);
+        },
+
+        _rulesFor(event) {
+          return this.transitions[this._key(this.state, event)]
+              ?? this.transitions[this._key("*", event)]
+              ?? null;
+        },
+
+        _pickRule(event, payload) {
+          const rules = this._rulesFor(event);
+          if (!rules) return null;
+
+          for (const rule of rules) {
+            // condición específica de regla, o global por evento
+            const condFn = rule.cond ?? this.conditions[event];
+            if (typeof condFn === "function" && !condFn(this, payload)) continue;
+
+            return rule;
+          }
+          return null;
+        },
+
+        can(event) {
+          return !!this._pickRule(event, { note: this.payloadText });
+        },
+
+        trigger(event, payload = {}) {
+          const rule = this._pickRule(event, payload);
+          if (!rule) {
+            this._push(`INVALID/BLOCKED: ${this.state} --${event}--> ?`);
+            return false;
+          }
+
+          // before (regla o global)
+          const beforeFn = rule.before ?? this.callbacks.before[event];
+          if (typeof beforeFn === "function") beforeFn(this, payload);
+
+          if (rule.internal) {
+            this._push(`${this.state} --${event}--> (internal)`);
+            const afterFn = rule.after ?? this.callbacks.after[event];
+            if (typeof afterFn === "function") afterFn(this, payload);
+            return true;
+          }
+
+          // exit hook
+          const from = this.state;
+          const onExitFn = this.onExit[from];
+          if (typeof onExitFn === "function") onExitFn(this, payload);
+
+          // transición
+          this.state = rule.to;
+          this._push(`${from} --${event}--> ${this.state}`);
+
+          // enter hook
+          const onEnterFn = this.onEnter[this.state];
+          if (typeof onEnterFn === "function") onEnterFn(this, payload);
+
+          // after hook
+          const afterFn = rule.after ?? this.callbacks.after[event];
+          if (typeof afterFn === "function") afterFn(this, payload);
+
+          return true;
+        },
+      };
+    }
+  </script>
+</body>
+</html>
